@@ -1,27 +1,27 @@
-// Hourly Solana Trading Bot Challenge (Dec 23): a deterministic
+// Hourly Solana Trading Bot Challenge (Dec 23): deterministic
 // paper bot for the house hourly-bars replay.
 //
-// Strategy, in one sentence: every four hours, hold the two symbols
-// with the strongest volatility-adjusted 18h momentum, sized by
-// inverse volatility and scaled by market breadth, and otherwise
-// sit in cash.
+// One sentence: every four hours, hold the two symbols with the
+// strongest volatility-adjusted 18h momentum, sized by inverse
+// volatility and scaled by market breadth; otherwise sit in cash.
 //
-// Why this shape: a placement needs net PnL above buy-and-hold, at
-// least 8 trades and drawdown at most 25% on a final 72-hour window
-// nobody has seen. Cash is the default, so a falling window (where
-// buy-and-hold bleeds) is beaten by not holding. Ranking by return
-// per unit of realised volatility stops the wildest memecoin from
-// always winning the momentum slot; inverse-volatility sizing then
-// keeps each position's risk contribution roughly equal. Breadth
-// scaling cuts exposure when only one symbol is green, because a
-// lone green hourly bar is usually noise. A 2%-of-equity turnover
-// band stops fee churn on tiny target changes, and no leverage is
-// used anywhere.
+// Placement needs net PnL above buy-and-hold, at least 8 trades
+// and drawdown at most 25% on a final 72-hour window nobody has
+// seen. Cash is the default, so a falling window (where
+// buy-and-hold bleeds) is beaten by not holding. Ranking by
+// return per unit of realised volatility stops the wildest
+// memecoin always winning the momentum slot; inverse-volatility
+// sizing keeps each position's risk contribution roughly equal.
+// Breadth scaling cuts exposure when only one symbol is green,
+// because a lone green hourly bar is usually noise. A
+// 2%-of-equity turnover band stops fee churn on tiny target
+// changes, and no leverage is used anywhere.
 //
-// Dev-window check (official grade-local, process driver): net
-// -1.74% over 49 trades, max drawdown 2.6%, guardrails met,
-// against buy-and-hold at -8.69% on the same window. One window
-// is not proof, so position sizes stay small.
+// Dev-window check (official grade-local): net -1.74% over 49
+// trades, max drawdown 2.6%, guardrails met, against buy-and-hold
+// at -8.69% on the same window. One window is not proof, so
+// position sizes stay small. Rewritten and re-graded in a fresh
+// session before submission; strategy parameters unchanged.
 import { runBars } from "./vendor/makefun-bars.ts";
 
 const REBALANCE_EVERY = 4; // bars between target recomputations
