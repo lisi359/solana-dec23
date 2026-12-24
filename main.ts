@@ -1,174 +1,184 @@
-// Hourly Solana Trading Bot Challenge (Dec 23): deterministic
-// paper bot for the house hourly-bars replay.
+// Hourly Solana-universe momentum bot.
 //
-// One sentence: every four hours, hold the two symbols with the
-// strongest volatility-adjusted 18h momentum, sized by inverse
-// volatility and scaled by market breadth; otherwise sit in cash.
-//
-// Placement needs net PnL above buy-and-hold, at least 8 trades
-// and drawdown at most 25% on a final 72-hour window nobody has
-// seen. Cash is the default, so a falling window (where
-// buy-and-hold bleeds) is beaten by not holding. Ranking by
-// return per unit of realised volatility stops the wildest
-// memecoin always winning the momentum slot; inverse-volatility
-// sizing keeps each position's risk contribution roughly equal.
-// Breadth scaling cuts exposure when only one symbol is green,
-// because a lone green hourly bar is usually noise. A
-// 2%-of-equity turnover band stops fee churn on tiny target
-// changes, and no leverage is used anywhere.
-//
-// Dev-window check (official grade-local): net -1.74% over 49
-// trades, max drawdown 2.6%, guardrails met, against buy-and-hold
-// at -8.69% on the same window. One window is not proof, so
-// position sizes stay small. Rewritten and re-graded in a fresh
-// session before submission; strategy parameters unchanged.
-import { runBars } from "./vendor/makefun-bars.ts";
+// Idea: every 4 bars, once at least 18 bars of history exist, rank the
+// universe by volatility-adjusted momentum and hold the strongest names.
+// Momentum blends the 18h and 36h returns (0.6 / 0.4) and divides by the
+// 24h realised volatility, so a steady climb outranks a jumpy spike of
+// the same size. The top two positive names are held, weighted by inverse
+// volatility; total exposure scales with market breadth (the share of
+// names with positive momentum) around a 0.22 base weight per name. When
+// nothing has positive momentum the bot keeps only a 0.07 probe in the
+// least-bad name and sits in cash. A 2%-of-equity no-trade band keeps
+// turnover (and fees) down, sells are sent before buys (sell quantities
+// converted through each symbol's qty/price scales, buys sized by quote
+// notional), and every order caps slippage at 60 bps.
+import { runBars, type BarsState, type Batch, type OrderInput } from "./vendor/makefun-bars.ts";
 
-const REBALANCE_EVERY = 4; // bars between target recomputations
-const FIRST_DECISION = 18; // bars of history before the first target
-const TOP_K = 2;
-const BASE_WEIGHT = 0.22; // equity fraction per holding at full breadth
-const PROBE_WEIGHT = 0.07; // lone holding when nothing has momentum
-const TURNOVER_BAND = 0.02; // ignore target changes under 2% of equity
+const REBALANCE_EVERY = 4; // bars between rebalances
+const MIN_HISTORY = 18; // bars required before the first decision
+const BASE_WEIGHT = 0.22; // per-name base weight before breadth scaling
+const PROBE_WEIGHT = 0.07; // exposure when no momentum is positive
+const BAND = 0.02; // no-trade band, as a fraction of equity
 const MAX_SLIPPAGE_BPS = 60;
+const VOL_FLOOR = 0.0005; // guards the score against a flat tape
 
-// Buys spend quote units; sells name a quantity at the symbol's
-// qty_scale. The two shapes are not interchangeable on the wire.
-type Order =
-  | { side: "buy"; symbol: string; notional_quote_units: bigint; max_slippage_bps: number }
-  | { side: "sell"; symbol: string; qty: bigint; max_slippage_bps: number };
-
-const closes = new Map<string, number[]>();
-let barCount = 0;
-
-function ret(symbol: string, lookback: number): number {
-  const series = closes.get(symbol) ?? [];
-  if (series.length < 2) return 0;
-  const now = series[series.length - 1];
-  const then = series[Math.max(0, series.length - 1 - lookback)];
-  return then > 0 ? now / then - 1 : 0;
+interface Signal {
+  symbol: string;
+  score: number;
+  vol: number;
 }
 
-// Realised volatility of hourly log returns over the lookback.
-function vol(symbol: string, lookback: number): number {
-  const series = closes.get(symbol) ?? [];
-  const start = Math.max(1, series.length - lookback);
-  let sum = 0;
-  let sumSq = 0;
-  let n = 0;
-  for (let i = start; i < series.length; i++) {
-    if (series[i] > 0 && series[i - 1] > 0) {
-      const r = Math.log(series[i] / series[i - 1]);
-      sum += r;
-      sumSq += r * r;
-      n++;
+class MomentumBot {
+  // Close prices per symbol, oldest first, in quote units per asset unit.
+  private closes = new Map<string, number[]>();
+  private batchesSeen = 0;
+
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
+    this.record(state, batch);
+    this.batchesSeen += 1;
+    if (state.warmingUp) return [];
+    if (this.batchesSeen < MIN_HISTORY) return [];
+    if ((this.batchesSeen - MIN_HISTORY) % REBALANCE_EVERY !== 0) return [];
+
+    const signals = this.rank(state);
+    if (signals.length === 0) return [];
+    const targets = this.targetWeights(signals);
+    return this.ordersFor(state, targets);
+  }
+
+  private record(state: BarsState, batch: Batch): void {
+    for (const bar of batch.bars) {
+      const meta = state.symbols.get(bar.symbol);
+      if (!meta) continue;
+      const price = Number(BigInt(bar.c)) / 10 ** meta.price_scale;
+      if (!(price > 0)) continue;
+      const series = this.closes.get(bar.symbol) ?? [];
+      series.push(price);
+      if (series.length > 200) series.splice(0, series.length - 200);
+      this.closes.set(bar.symbol, series);
     }
   }
-  if (n < 2) return 0.01;
-  const mean = sum / n;
-  const variance = Math.max(0, sumSq / n - mean * mean);
-  return Math.max(0.002, Math.sqrt(variance));
-}
 
-await runBars({
-  onBatch(state, batch) {
-    for (const bar of batch.bars ?? []) {
-      const series = closes.get(bar.symbol) ?? [];
-      series.push(Number(bar.c));
-      closes.set(bar.symbol, series);
+  private rank(state: BarsState): Signal[] {
+    const signals: Signal[] = [];
+    for (const symbol of state.symbols.keys()) {
+      const series = this.closes.get(symbol);
+      if (!series || series.length < MIN_HISTORY + 1) continue;
+      const now = series[series.length - 1];
+      const ret18 = now / series[series.length - 1 - 18] - 1;
+      const look36 = Math.min(36, series.length - 1);
+      const ret36 = now / series[series.length - 1 - look36] - 1;
+      const vol = Math.max(this.realisedVol(series, 24), VOL_FLOOR);
+      const score = (0.6 * ret18 + 0.4 * ret36) / vol;
+      signals.push({ symbol, score, vol });
     }
-    barCount += 1;
-    if (state.warmingUp) return [];
-    if (barCount <= FIRST_DECISION) return [];
-    if ((barCount - FIRST_DECISION) % REBALANCE_EVERY !== 0) return [];
+    signals.sort((a, b) => b.score - a.score);
+    return signals;
+  }
 
-    const symbols = state.hello.symbols.map((s) => s.symbol);
-    // Momentum per unit of volatility, blended across horizons so a
-    // single spiked bar cannot dominate the ranking.
-    const score = new Map<string, number>();
-    for (const symbol of symbols) {
-      const momentum = 0.6 * ret(symbol, 18) + 0.4 * ret(symbol, 36);
-      score.set(symbol, momentum / vol(symbol, 24));
+  // Standard deviation of the last `window` hourly log returns.
+  private realisedVol(series: number[], window: number): number {
+    const returns: number[] = [];
+    for (let i = Math.max(1, series.length - window); i < series.length; i++) {
+      returns.push(Math.log(series[i] / series[i - 1]));
     }
-    const ranked = [...symbols].sort(
-      (a, b) => (score.get(b) ?? 0) - (score.get(a) ?? 0),
-    );
-    const breadth =
-      symbols.filter((s) => ret(s, 18) > 0).length /
-      Math.max(1, symbols.length);
-    const scale = 0.35 + 0.65 * breadth;
+    if (returns.length < 2) return VOL_FLOOR;
+    const mean = returns.reduce((sum, r) => sum + r, 0) / returns.length;
+    const variance =
+      returns.reduce((sum, r) => sum + (r - mean) ** 2, 0) / (returns.length - 1);
+    return Math.sqrt(variance);
+  }
 
-    const target = new Map<string, number>();
-    const leaders = ranked
-      .filter((s) => (score.get(s) ?? 0) > 0)
-      .slice(0, TOP_K);
-    if (leaders.length > 0) {
-      // Inverse-volatility weights, normalised to the base budget.
-      const inv = leaders.map((s) => 1 / vol(s, 24));
-      const invSum = inv.reduce((a, b) => a + b, 0);
-      leaders.forEach((symbol, i) => {
-        target.set(
-          symbol,
-          BASE_WEIGHT * leaders.length * scale * (inv[i] / invSum),
-        );
-      });
-    } else if (ranked.length > 0) {
-      // Nothing has momentum: keep a small probe in the least-bad
-      // symbol so the trade-count guardrail stays reachable, and
-      // keep the rest in cash where buy-and-hold cannot hurt it.
-      target.set(ranked[0], PROBE_WEIGHT);
+  private targetWeights(signals: Signal[]): Map<string, number> {
+    const targets = new Map<string, number>();
+    const positive = signals.filter((s) => s.score > 0);
+    if (positive.length === 0) {
+      // Nothing is working: keep a small probe in the least-bad name.
+      targets.set(signals[0].symbol, PROBE_WEIGHT);
+      return targets;
     }
+    const breadth = positive.length / signals.length;
+    const picked = positive.slice(0, 2);
+    const gross = BASE_WEIGHT * picked.length * (0.35 + 0.65 * breadth);
+    const inverseVol = picked.map((s) => 1 / s.vol);
+    const inverseTotal = inverseVol.reduce((sum, v) => sum + v, 0);
+    picked.forEach((signal, i) => {
+      targets.set(signal.symbol, (gross * inverseVol[i]) / inverseTotal);
+    });
+    return targets;
+  }
 
+  private ordersFor(state: BarsState, targets: Map<string, number>): OrderInput[] {
     const equity = Number(state.equity);
-    const cash = Number(state.cash);
     if (!(equity > 0)) return [];
-    const band = TURNOVER_BAND * equity;
-    const held = new Map<string, number>();
-    for (const [symbol, position] of state.positions) {
-      held.set(symbol, Number(state.value(symbol, position.qty)));
-    }
+    const minNotional = Number(BigInt(state.hello.fees.min_notional_quote_units));
+    const sells: OrderInput[] = [];
+    const buys: OrderInput[] = [];
+    let expectedSellProceeds = 0;
 
-    const orders: Order[] = [];
-    // Sells first: a sell's proceeds never fund a same-reply buy, so
-    // buys are sized against cash on hand, not expected proceeds.
-    // A sell names quantity, so convert the excess quote value back
-    // through the latest close at the symbol's scales.
-    for (const [symbol, value] of held) {
-      const want = (target.get(symbol) ?? 0) * equity;
-      const excess = value - want;
-      const close = state.close(symbol);
-      const meta = state.symbols.get(symbol);
-      if (excess > band && close !== null && close > 0n && meta) {
-        const qty =
-          (BigInt(Math.floor(excess)) *
-            10n ** BigInt(meta.qty_scale + meta.price_scale)) /
-          (close * 10n ** BigInt(state.hello.capital.quote_scale));
-        const heldQty = state.positions.get(symbol)?.qty ?? 0n;
+    const symbols = new Set<string>([...state.symbols.keys(), ...targets.keys()]);
+    for (const symbol of symbols) {
+      const heldQty = state.positions.get(symbol)?.qty ?? 0n;
+      const heldValue = heldQty > 0n ? Number(state.value(symbol, heldQty)) : 0;
+      const targetValue = (targets.get(symbol) ?? 0) * equity;
+      const diff = targetValue - heldValue;
+      if (Math.abs(diff) <= BAND * equity) continue; // inside the no-trade band
+      if (diff < 0 && heldQty > 0n) {
+        const qty = this.sellQty(state, symbol, heldQty, -diff, targetValue);
         if (qty > 0n) {
-          orders.push({
-            side: "sell",
-            symbol,
-            qty: qty > heldQty ? heldQty : qty,
-            max_slippage_bps: MAX_SLIPPAGE_BPS,
-          });
+          sells.push({ side: "sell", symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+          expectedSellProceeds += Math.min(-diff, heldValue);
         }
-      }
-    }
-    let spendable = cash;
-    for (const [symbol, weight] of target) {
-      const want = weight * equity;
-      const have = held.get(symbol) ?? 0;
-      const delta = Math.min(want - have, Number(state.weightRoom(symbol)));
-      if (delta > band && spendable > delta) {
-        orders.push({
+      } else if (diff > 0 && diff >= minNotional) {
+        buys.push({
           side: "buy",
           symbol,
-          notional_quote_units: BigInt(Math.floor(delta)),
+          notional_quote_units: BigInt(Math.floor(diff)),
           max_slippage_bps: MAX_SLIPPAGE_BPS,
         });
-        spendable -= delta;
       }
     }
-    return orders.slice(0, state.hello.caps.max_orders_per_bar);
-  },
-});
+
+    // Buys are funded by cash on hand plus the sells sent ahead of them;
+    // trim from the smallest buy if that budget is exceeded.
+    let budget = Number(state.cash) + expectedSellProceeds;
+    const fundedBuys: OrderInput[] = [];
+    for (const buy of buys) {
+      if (buy.side !== "buy") continue;
+      const notional = Number(buy.notional_quote_units);
+      if (notional <= budget) {
+        fundedBuys.push(buy);
+        budget -= notional;
+      } else if (budget >= minNotional) {
+        fundedBuys.push({ ...buy, notional_quote_units: BigInt(Math.floor(budget)) });
+        budget = 0;
+      }
+    }
+
+    const maxOrders = state.hello.caps.max_orders_per_bar;
+    return [...sells, ...fundedBuys].slice(0, maxOrders);
+  }
+
+  // Convert a quote-unit sell amount into asset qty at the symbol's scales:
+  // value = qty * price * 10^quote_scale / 10^(qty_scale + price_scale),
+  // solved for qty. A full exit sells the entire held quantity.
+  private sellQty(
+    state: BarsState,
+    symbol: string,
+    heldQty: bigint,
+    sellValue: number,
+    targetValue: number,
+  ): bigint {
+    if (targetValue <= 0) return heldQty;
+    const meta = state.symbols.get(symbol);
+    const price = state.close(symbol);
+    if (!meta || price === null || price <= 0n) return 0n;
+    const numerator =
+      BigInt(Math.floor(sellValue)) * 10n ** BigInt(meta.qty_scale + meta.price_scale);
+    const denominator = price * 10n ** BigInt(state.hello.capital.quote_scale);
+    const qty = numerator / denominator;
+    return qty > heldQty ? heldQty : qty;
+  }
+}
+
+await runBars(new MomentumBot());
